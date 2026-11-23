@@ -1,7 +1,7 @@
 {
   "source_url": "https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_cnip.conf",
-  "source_sha256": "2a355991e6f74e95da26cb3b453efda9dbefb3688359d79ebd730d774ff78b8f",
-  "output_sha256": "2f38ba97f167e1bdd241d752f174e940acbcb021e85fd7e4532357ca8fe3163d",
+  "source_sha256": "0aee24f2bbfcf804fc5787ec45fecb667be6badc83b0172aaecb81005acfb1c7",
+  "output_sha256": "5fe256c859772955d57e6a49127d1fc616094b16b7505e1d1ba6daaae86cdfd3",
   "upstream_rules": 392,
   "output_rules": 590,
   "automatic_self_update_url": "https://raw.githubusercontent.com/pratmemz/shadowrocket-r3-auto/main/sr_cnip_r3_auto.conf",
