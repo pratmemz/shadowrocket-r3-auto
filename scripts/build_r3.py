@@ -1,236 +1,271 @@
 #!/usr/bin/env python3
-"""Rebuild R3 over the newest Johnshall sr_cnip.conf. No third-party packages.
-
-Fail closed: if upstream's required layout/DNS or GEOIP/FINAL anchors change,
-stop rather than publishing an unreviewed or potentially leaky configuration.
-"""
-from __future__ import annotations
-
+"""R3.1. Johnshall sr_cnip.conf only. Compatible with the existing R3 workflow."""
 import argparse
+import collections
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
+import time
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE = "https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_cnip.conf"
+SELF = "https://raw.githubusercontent.com/{}/main/sr_cnip_r3_auto.conf"
+ORIGINAL_URL = "https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_cnip.conf"
 EXPECTED_DNS = "https://dns.alidns.com/dns-query, https://doh.pub/dns-query"
-R3_DNS = """# R3 stable domestic DoH: foreign proxy domains should be resolved at the proxy side.
+GENERAL_KEYS = {"ipv6", "bypass-system", "skip-proxy", "bypass-tun", "dns-server"}
+DNS = """# R3.1: direct and node DNS. Proxy destination names should be resolved remotely.
 dns-server = https://dns.alidns.com/dns-query#no-h3, https://doh.pub/dns-query#no-h3
 fallback-dns-server = https://dns.alidns.com/dns-query#no-h3, https://doh.pub/dns-query#no-h3
 dns-direct-system = false
-proxy-dns-server = https://dns.alidns.com/dns-query#no-h3"""
-HEADER = """# R3 auto-generated from Johnshall sr_cnip.conf; no node credentials included.
-# Original upstream rules preserved. May not prevent every OS/application DNS leak.
-# For iOS, validate compatibility and app-specific UDP behavior before everyday use.
-"""
+proxy-dns-server = https://dns.alidns.com/dns-query#no-h3
+always-ip-address = false
+udp-policy-not-supported-behaviour = REJECT"""
+HEADER = """# R3.1 | Johnshall / Moshel | sr_cnip.conf (no ad filtering)
+# https://github.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever
+# Local overlay: no pre-resolution for IP rules, Google CN exceptions, no rewriting or MITM.
+# Only [General] and [Rule] are emitted. Client and provider behaviour still needs testing."""
+BASE = ROOT / "tests/fixtures/original_user.conf"
+TAIL = ["GEOIP,CN,DIRECT,no-resolve", "FINAL,PROXY,dns-failed"]
+MAX = 1_000_000
 
-class PatchError(RuntimeError):
+
+class PatchError(ValueError):
     pass
 
 
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def check(ok, detail):
+    if not ok:
+        raise PatchError(detail)
 
 
-def fetch_url(url: str) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": "Shadowrocket-R3-Autosync/1.0"})
-    with urllib.request.urlopen(request, timeout=25) as resp:
-        raw = resp.read(1_000_001)
-    if len(raw) > 1_000_000:
-        raise PatchError("Upstream larger than 1MB, refuse update")
-    return raw.decode("utf-8-sig")
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
 
 
-def extract_section(source: str, name: str) -> str:
-    matches = list(re.finditer(rf"(?m)^\[{re.escape(name)}\][ \t]*$", source))
-    if len(matches) != 1:
-        raise PatchError(f"Expected one [{name}], found {len(matches)}")
-    match = matches[0]
-    nxt = re.search(r"(?m)^\[[^\]\r\n]+\][ \t]*$", source[match.end():])
-    if nxt:
-        return source[match.end():match.end()+nxt.start()]
-    return source[match.end():]
+def fetch_url(url):
+    check(url == DEFAULT_SOURCE, "Wrong upstream")
+    req = urllib.request.Request(url, headers={"User-Agent": "Shadowrocket-R3.1-sync"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=22) as resp:
+                check(resp.geturl() == DEFAULT_SOURCE and resp.status == 200, "Unexpected HTTP response")
+                raw = resp.read(MAX + 1)
+                check(len(raw) <= MAX, "Upstream too large")
+                return raw.decode("utf-8-sig")
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                raise
+        except OSError:
+            if attempt == 2:
+                raise
+        time.sleep(2 ** attempt)
 
 
-def rule_lines(source: str) -> list[str]:
-    return [ln.strip() for ln in extract_section(source,"Rule").splitlines()
-            if ln.strip() and not ln.lstrip().startswith(("#", ";"))]
-
-
-def normalize_base_rule(line: str) -> str:
-    main = re.split(r"\s+(?://|#)", line.strip(), maxsplit=1)[0]
-    return main.casefold().replace(",no-resolve", "").strip()
-
-
-def patch_upstream(source: str, update_url: str | None) -> str:
-    if not source.endswith("\n"):
-        source += "\n"
-    if len(source) < 1500 or len(source) > 1_000_000:
-        raise PatchError("Upstream content length unusual")
-    if source.count("[General]") != 1 or source.count("[Rule]") != 1:
-        raise PatchError("Unrecognized upstream sections")
-    # Refuse accidental HTML/login/error content or already patched input.
-    if "# ---- R3:" in source or "<!DOCTYPE" in source[:1000]:
-        raise PatchError("Upstream is not the pristine source")
-    gen = extract_section(source,"General")
-    rules = extract_section(source,"Rule")
-    other_required = ["[URL Rewrite]", "[MITM]"]
-    if any(t not in source for t in other_required):
-        raise PatchError("Missing expected upstream section(s)")
-    src_rule_lines = rule_lines(source)
-    if len(src_rule_lines) < 100:
-        raise PatchError("Unexpectedly few upstream rules")
-    for key in ("dns-server", "update-url", "fallback-dns-server", "dns-direct-system", "proxy-dns-server"):
-        entries = [l for l in gen.splitlines() if re.match(rf"\s*{re.escape(key)}\s*=",l)]
-        if key == "dns-server":
-            if len(entries) != 1 or entries[0].split("=",1)[1].strip() != EXPECTED_DNS:
-                raise PatchError("Upstream primary DNS changed: manual review required")
-        elif key != "update-url" and entries:
-            raise PatchError(f"Upstream now sets {key}; manual review required")
-        elif key == "update-url" and len(entries) > 1:
-            raise PatchError("Multiple upstream update-url directives")
-    lines=[]
-    for ln in gen.splitlines():
-        if re.match(r"\s*dns-server\s*=",ln):
-            lines.extend(R3_DNS.splitlines())
-        elif re.match(r"\s*update-url\s*=",ln):
+def split_sections(text):
+    check(0 < len(text.encode("utf8")) <= MAX, "Invalid document size")
+    sections = {}
+    current = None
+    for line in text.splitlines():
+        t = line.strip()
+        if not t or t.startswith(("#", ";", "//")):
             continue
+        check(not any(ord(c) < 32 and c != "\t" for c in t), "Control character in config")
+        if t.startswith("["):
+            check(re.fullmatch(r"\[[A-Za-z ]+\]", t) and t[1:-1] not in sections, "Unexpected or duplicate section")
+            current = t[1:-1]
+            sections[current] = []
         else:
-            lines.append(ln)
+            check(current is not None, "Unexpected text outside a section")
+            sections[current].append(t)
+    return sections
+
+
+def general(rows):
+    result = {}
+    for row in rows:
+        key, sep, value = row.partition("=")
+        key = key.strip()
+        check(sep and key not in result and re.fullmatch("[a-z0-9-]+",key), "Unexpected or duplicate General key")
+        result[key] = value.strip()
+    return result
+
+
+def domain_name(name):
+    labels = name.split(".")
+    check(len(name) <= 253 and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",label) for label in labels), "Invalid domain")
+
+
+def parsed(row, policy):
+    # Only emit known grammar. Do not pass untrusted comments through.
+    fields = [v.strip() for v in re.split(r"\s+(?:#|//)",row,1)[0].split(",")]
+    check(len(fields) in (3,4) and fields[2].upper()==policy, "Unexpected route policy")
+    kind, name = fields[0].upper(), fields[1].lower()
+    if kind == "IP-CIDR":
+        check(len(fields)==3 or fields[3].lower()=="no-resolve", "Invalid IP flag")
+        check("/" in name, "Expected a CIDR prefix")
+        net = ipaddress.ip_network(name, strict=True)
+        check(net.prefixlen >= (8 if net.version==4 else 16), "Network too broad")
+        return f"IP-CIDR,{net},{policy},no-resolve"
+    check(len(fields)==3 and kind in ("DOMAIN-SUFFIX","DOMAIN","DOMAIN-KEYWORD"),"Unsupported rule")
+    if name!="中国" or policy!="DIRECT":
+        domain_name(name)
+    if kind=="DOMAIN-KEYWORD":
+        check(name in ("aws","amazon"), "New broad keyword requires review")
+    elif kind=="DOMAIN-SUFFIX":
+        check("." in name or (policy=="DIRECT" and name in ("cn","中国","xn--fiqs8s","xn--fiqz9s")), "New top-level domain requires review")
+    return f"{kind},{name},{policy}"
+
+
+def upstream(text):
+    sec = split_sections(text)
+    check(list(sec)==["General","Rule","URL Rewrite","MITM"], "Upstream layout changed")
+    g = general(sec["General"])
+    check(g.pop("update-url",ORIGINAL_URL)==ORIGINAL_URL and set(g)==GENERAL_KEYS, "Upstream General changed")
+    check(g["dns-server"]==EXPECTED_DNS and g["ipv6"]=="false" and g["bypass-system"]=="true", "DNS or interface policy changed")
+    # Never propagate the rewrite / interception sections. Stop if the known contents change.
+    pattern = r"^https?://(www.)?(g|google)\.cn"
+    check(sec["URL Rewrite"] in ([pattern+" https://www.google.com 302"], ["'"+pattern+"' 'https://www.google.com' 302"]), "Review upstream rewrite")
+    check(sec["MITM"]==["hostname = *.google.cn,*.googlevideo.com"],"Review upstream MITM")
+    rules=sec["Rule"]
+    check([r.upper() for r in rules[-2:]]==["GEOIP,CN,DIRECT","FINAL,PROXY"],"Unexpected GEOIP / FINAL")
+    return g,[parsed(r,"PROXY") for r in rules[:-2]]
+
+
+def local_rules(name,policy):
+    path=ROOT/"patches"/name
+    return [parsed(s.strip(),policy) for s in path.read_text(encoding="utf8").splitlines()
+            if s.strip() and not s.lstrip().startswith(("#",";"))]
+
+
+def rule_lines(text):
+    return split_sections(text)["Rule"]
+
+
+def match(rules, domain):
+    host=domain.lower().rstrip(".")
+    for row in rules:
+        parts=row.split(",")
+        kind,value=parts[:2]
+        if kind=="FINAL":
+            return value,row
+        if ((kind=="DOMAIN-SUFFIX" and (host==value or host.endswith("."+value))) or
+            (kind=="DOMAIN" and host==value) or (kind=="DOMAIN-KEYWORD" and value in host)):
+            return parts[2],row
+    raise PatchError("No actual FINAL in policy")
+
+
+def domain_policy(text, domain):
+    return match(rule_lines(text),domain)[0]
+
+
+def validate(text,expected,settings):
+    sec=split_sections(text)
+    check(list(sec)==["General","Rule"] and general(sec["General"])==settings,"Output settings changed")
+    rows=sec["Rule"]
+    check(rows==expected and rows[-2:]==TAIL,"Upstream sequence or final policy changed")
+    for r in rows[:-2]:
+        if r.startswith("IP-CIDR,"):
+            check(r.endswith(",no-resolve"),"IP rule triggers local resolution")
+    # A match via FINAL cannot masquerade as an explicit exception.
+    for suffix in ("google.cn","googleapis.cn","gstatic.cn","ggpht.cn","google.com.cn","g.cn",
+                   "googlecnapps.cn","gstaticcnapps.cn","gkecnapps.cn","doubleclick.cn","googleadsserving.cn",
+                   "google.com","youtube.com","openai.com","chatgpt.com","dns.google","cloudflare-dns.com",
+                   "bufanche.com","dnsleaktest.com","browserleaks.com","ipleak.net"):
+        want="DOMAIN-SUFFIX,"+suffix+",PROXY"
+        for d in (suffix,"probe."+suffix):
+            check(match(rows,d)==("PROXY",want), "Missing priority rule for "+d)
+    for d in ("www.baidu.com","www.qq.com","www.jd.com","www.bilibili.com","example.cn","notgoogleapis.cn"):
+        check(match(rows,d)[0]=="DIRECT","Domestic route changed for "+d)
+    for d in ("services.googleapis.cn","earth.google.com","www.google.cn","raw.githubusercontent.com"):
+        check(match(rows,d)[0]=="PROXY" and match(rows,d)[1]!=TAIL[1], "Lost explicit route for "+d)
+    check(match(rows,"r31-probe.invalid")==("PROXY",TAIL[1]),"Check default policy")
+    for addr in ("8.8.8.8","8.8.4.4","1.1.1.1","1.0.0.1"):
+        check("IP-CIDR,"+addr+"/32,PROXY,no-resolve" in rows,"Missing resolver route")
+
+
+def patch_upstream(source,update_url=None,previous_count=None):
+    g,body=upstream(source)
+    g0,base=upstream(BASE.read_text(encoding="utf8"))
+    check(g==g0,"Upstream changed General or bypass lists")
+    # Reject a large contraction, expansion, or equivalent-size replacement.
+    a,b=collections.Counter(base),collections.Counter(body)
+    retained=sum((a&b).values())
+    check(retained*10 >= len(base)*9 and len(body)*10 <= len(base)*12, "Rules shifted too far from reviewed snapshot")
+    if previous_count is not None:
+        check(isinstance(previous_count,int) and 90*previous_count<=100*(len(body)+2)<=120*previous_count, "Review large change since last release")
     if update_url:
-        if not update_url.startswith("https://") or " " in update_url:
-            raise PatchError("update-url must be HTTPS without spaces")
-        lines.append("update-url = " + update_url)
-    else:
-        lines.append("# update-url intentionally omitted until hosted in your GitHub repository")
-    new_gen="\n".join(lines).rstrip()+"\n"
-
-    priority=(ROOT/'patches/priority_proxy.txt').read_text(encoding='utf-8').rstrip()+"\n"
-    direct=(ROOT/'patches/domestic_direct.txt').read_text(encoding='utf-8').rstrip()+"\n"
-    original=rules.splitlines()
-    # Only accept the known two-rule tail. Changing these policies should fail closed.
-    active=[(i,ln.strip()) for i,ln in enumerate(original) if ln.strip() and not ln.lstrip().startswith(("#",";"))]
-    if len(active) < 100 or [v.upper() for _,v in active[-2:]] != ["GEOIP,CN,DIRECT", "FINAL,PROXY"]:
-        raise PatchError("Upstream GEOIP/FINAL tail changed: manual review required")
-    geo_idx,final_idx=active[-2][0],active[-1][0]
-    processed=[]
-    for i,ln in enumerate(original):
-        if i == geo_idx:
-            processed.append(direct.rstrip("\n"))
-            processed.append("# Do not pre-resolve unknown domains for GEOIP classification.")
-            processed.append("GEOIP,CN,DIRECT,no-resolve")
-        elif i == final_idx:
-            processed.append("FINAL,PROXY,dns-failed")
-        elif re.match(r"\s*IP-CIDR,",ln,flags=re.IGNORECASE):
-            # Only modify a PROXY IP-CIDR rule. Keep all domain rules as downloaded.
-            code,sep,comment=ln.partition(" //")
-            if not sep:
-                # '#' is only recognized as a comment after whitespace.
-                m=re.search(r"\s+#",ln)
-                if m:
-                    code,sep,comment=ln[:m.start()],ln[m.start():],""
-                else:
-                    code,sep,comment=ln,"",""
-            parts=[p.strip() for p in code.split(",")]
-            if len(parts)>=3 and parts[2].upper()=="PROXY" and not any(p.lower()=="no-resolve" for p in parts[3:]):
-                code=code.rstrip()+",no-resolve"
-            processed.append(code+sep+comment)
-        else:
-            processed.append(ln)
-    new_rules="\n"+priority+"# ---- Original Johnshall rules follow ----\n"+"\n".join(processed).lstrip("\n").rstrip()+"\n\n"
-
-    old_general_pattern=r"(?ms)^\[General\][ \t]*\n.*?(?=^\[Rule\][ \t]*$)"
-    old_rule_pattern=r"(?ms)^\[Rule\][ \t]*\n.*?(?=^\[[^\]\r\n]+\][ \t]*$)"
-    output = re.sub(old_general_pattern,lambda _:"[General]\n"+new_gen+"\n",source,count=1)
-    output = re.sub(old_rule_pattern,lambda _:"[Rule]"+new_rules,output,count=1)
-    output = HEADER + output
-    validate(source,output,update_url)
-    return output
-
-
-def domain_policy(out: str, domain: str) -> str:
-    """Approximate first matching domain-suffix policy for static tests."""
-    for ln in rule_lines(out):
-        parts=[p.strip() for p in ln.split(",")]
-        if len(parts)>=3:
-            typ, rule, policy=parts[:3]
-            if typ.upper()=="DOMAIN-SUFFIX" and (domain==rule or domain.endswith("."+rule)):
-                return policy.upper()
-            if typ.upper()=="DOMAIN" and domain==rule:
-                return policy.upper()
-    return "PROXY" # FINAL
-
-
-def validate(upstream: str, out: str, update_url: str | None) -> None:
-    assert out.count("[General]")==1 and out.count("[Rule]")==1
-    assert out.count("GEOIP,CN,DIRECT,no-resolve")==1
-    assert out.count("FINAL,PROXY,dns-failed")==1
-    assert out.count("fallback-dns-server = ")==1
-    assert out.count("proxy-dns-server = ")==1
-    assert out.count("dns-direct-system = false")==1
-    assert sum(ln.startswith("dns-server = https://dns.alidns.com/dns-query#no-h3") for ln in out.splitlines())==1
+        check(re.fullmatch(r"https://raw\.githubusercontent\.com/[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*/main/sr_cnip_r3_auto\.conf",update_url),"Unexpected self-update URL")
+    priority=local_rules("priority_proxy.txt","PROXY")
+    domestic=local_rules("domestic_direct.txt","DIRECT")
+    gs=[f"{k} = {g[k]}" for k in ("ipv6","bypass-system","skip-proxy","bypass-tun")]+DNS.splitlines()
     if update_url:
-        assert sum(ln.startswith("update-url = ") for ln in out.splitlines())==1, "Unexpected duplicated update-url"
-        assert f"update-url = {update_url}" in out
-    # Every upstream rule retained, except only the deliberately replaced GEOIP/FINAL tail.
-    original_rules=[l for l in rule_lines(upstream)
-                    if l.upper() not in ("GEOIP,CN,DIRECT","FINAL,PROXY")]
-    converted={normalize_base_rule(l) for l in rule_lines(out)}
-    lost=[l for l in original_rules if normalize_base_rule(l) not in converted]
-    if lost:
-        raise PatchError("Upstream rules lost: "+repr(lost[:5]))
-    for domain,policy in {
-        "www.google.com":"PROXY", "www.youtube.com":"PROXY",
-        "chatgpt.com":"PROXY","dns.google":"PROXY",
-        "random.bufanche.com":"PROXY", "foo.dnsleaktest.com":"PROXY",
-        "www.baidu.com":"DIRECT","www.qq.com":"DIRECT",
-        "www.jd.com":"DIRECT","www.bilibili.com":"DIRECT",
-    }.items():
-        actual=domain_policy(out,domain)
-        if actual!=policy:
-            raise PatchError(f"Domain simulation failed: {domain} {actual}!={policy}")
+        gs.append("update-url = "+update_url)
+    assembled=[HEADER,"","[General]",*gs,"","[Rule]","# Explicit PROXY exceptions",*priority,
+               "# Johnshall sr_cnip, in original order",*body,
+               "# Local DIRECT list",*domestic,*TAIL,""]
+    text="\n".join(assembled)
+    validate(text,priority+body+domestic+TAIL,general([x for x in gs if not x.startswith("#")]))
+    return text
 
 
-def main() -> int:
-    ap=argparse.ArgumentParser(description="Safely overlay the known-good R3 patch onto upstream Johnshall sr_cnip.conf")
-    g=ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--fetch",action="store_true",help="Read current official upstream through HTTPS")
-    g.add_argument("--source",type=Path,help="Read local upstream fixture")
-    ap.add_argument("--repo",help="GitHub OWNER/REPO, for self-update URL")
-    ap.add_argument("--output",type=Path,default=ROOT/'sr_cnip_r3_auto.conf')
-    ap.add_argument("--metadata",type=Path,default=None)
-    args=ap.parse_args()
+def atomic_write(path,text):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    name=None
     try:
-        raw=fetch_url(DEFAULT_SOURCE) if args.fetch else args.source.read_text(encoding="utf-8-sig")
-        if args.repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",args.repo):
-            raise PatchError("Invalid Github OWNER/REPO format")
-        update_url=(f"https://raw.githubusercontent.com/{args.repo}/main/sr_cnip_r3_auto.conf" if args.repo else None)
-        new=patch_upstream(raw,update_url)
-        # Atomic replacement only after all validations. An upstream error never replaces last stable file.
-        args.output.parent.mkdir(parents=True,exist_ok=True)
-        tmp=args.output.with_name(args.output.name+'.tmp')
-        tmp.write_text(new,encoding="utf-8")
-        os.replace(tmp,args.output)
-        report={
-            "source_url":DEFAULT_SOURCE if args.fetch else "local-fixture",
-            "source_sha256":digest(raw.encode('utf8')),
-            "output_sha256":digest(new.encode('utf8')),
-            "upstream_rules":len(rule_lines(raw)),
-            "output_rules":len(rule_lines(new)),
-            "automatic_self_update_url":update_url,
-            "status":"PASS_STATIC_CHECKS_CLIENT_TEST_NOT_PERFORMED"
-        }
+        with tempfile.NamedTemporaryFile("w",dir=path.parent,encoding="utf8",delete=False) as f:
+            name=f.name
+            f.write(text)
+        os.replace(name,path)
+    finally:
+        if name:
+            Path(name).unlink(missing_ok=True)
+
+
+def main():
+    cli=argparse.ArgumentParser(description=__doc__)
+    which=cli.add_mutually_exclusive_group(required=True)
+    which.add_argument("--fetch",action="store_true")
+    which.add_argument("--source",type=Path)
+    cli.add_argument("--repo")
+    cli.add_argument("--output",type=Path,default=ROOT/"sr_cnip_r3_auto.conf")
+    cli.add_argument("--metadata",type=Path)
+    args=cli.parse_args()
+    try:
+        if args.fetch:
+            check(bool(args.repo),"Use --repo OWNER/REPO for online builds")
+        url=SELF.format(args.repo) if args.repo else None
+        prev=None
+        if args.metadata and args.metadata.exists():
+            check(args.metadata.resolve()!=args.output.resolve(),"Output and metadata must differ")
+            meta=json.loads(args.metadata.read_text(encoding="utf8"))
+            prev=meta["upstream_rules"]
+            if args.fetch:
+                check(args.output.exists() and digest(args.output.read_bytes())==meta["output_sha256"],"Published file and manifest differ")
+        source=fetch_url(DEFAULT_SOURCE) if args.fetch else args.source.read_text(encoding="utf-8-sig")
+        result=patch_upstream(source,url,prev)
+        report={"version":"R3.1","source_url":DEFAULT_SOURCE if args.fetch else "local-fixture",
+                "source_sha256":digest(source.encode()),"output_sha256":digest(result.encode()),
+                "upstream_rules":len(rule_lines(source)),"output_rules":len(rule_lines(result)),
+                "automatic_self_update_url":url,"status":"PASS_STATIC_CHECKS_CLIENT_TEST_NOT_PERFORMED"}
+        message=json.dumps(report,ensure_ascii=False,indent=2)+"\n"
         if args.metadata:
-            args.metadata.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n",encoding="utf8")
-        print(json.dumps(report,ensure_ascii=False,indent=2))
+            check(args.metadata.resolve()!=args.output.resolve(),"Output and metadata must differ")
+        atomic_write(args.output,result)
+        if args.metadata:
+            atomic_write(args.metadata,message)
+        print(message,end="")
         return 0
-    except (PatchError,AssertionError,UnicodeError,OSError,ValueError) as e:
-        print("FAIL_CLOSED: "+str(e),file=sys.stderr)
+    except (KeyError,ValueError,OSError,TypeError) as exc:
+        print("UPDATE STOPPED: "+str(exc),file=sys.stderr)
         return 1
+
 
 if __name__=="__main__":
     raise SystemExit(main())
