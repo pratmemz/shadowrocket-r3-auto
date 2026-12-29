@@ -54,7 +54,11 @@ class R31Tests(unittest.TestCase):
         self.assertEqual(dns["always-ip-address"],"false")
         self.assertEqual(dns["dns-direct-system"],"false")
         self.assertEqual(dns["udp-policy-not-supported-behaviour"],"REJECT")
-        self.assertEqual(dns["dns-server"],dns["fallback-dns-server"])
+        self.assertEqual(dns["dns-server"],"https://dns.google/dns-query#proxy")
+        self.assertEqual(dns["fallback-dns-server"],"https://cloudflare-dns.com/dns-query#proxy")
+        self.assertEqual(dns["direct-dns-server"],
+                         "https://dns.alidns.com/dns-query#no-h3, https://doh.pub/dns-query#no-h3")
+        self.assertEqual(dns["proxy-dns-server"],"https://dns.alidns.com/dns-query#no-h3")
         self.assertNotIn("system",dns["fallback-dns-server"])
         self.assertIn("alidns.com",dns["proxy-dns-server"])
         self.assertNotIn("hostname =",self.out)
@@ -115,6 +119,91 @@ class R31Tests(unittest.TestCase):
             with patch.object(sys,"argv",["build","--fetch","--repo","user/repo","--output",str(f)]), patch.object(r,"fetch_url",side_effect=OSError("test")), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(r.main(),1)
             self.assertEqual(f.read_text(encoding="utf8"),"previous")
+
+
+class R32Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source=r.BASE.read_text(encoding="utf8")
+        cls.profile=r.patch_upstream(cls.source)
+        cls.settings=r.general(r.split_sections(cls.profile)["General"])
+
+    def test_offline_trial_and_subscription_differ_only_by_update_url(self):
+        online=r.patch_upstream(self.source,URL)
+        self.assertNotIn("update-url",self.profile)
+        self.assertEqual(online.replace("update-url = "+URL+"\n",""),self.profile)
+
+    def test_strict_dns_and_resolver_targets(self):
+        for key in ("allow-dns-all","allow-dns-svcb","always-ip-address","dns-direct-system"):
+            self.assertEqual(self.settings[key],"false")
+        targets=self.settings["hijack-dns"].split(",")
+        expected=("8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 223.5.5.5 223.6.6.6 119.29.29.29 "
+                  "119.28.28.28 114.114.114.114 114.114.115.115 180.76.76.76").split()
+        self.assertCountEqual(targets,[a+":53" for a in expected])
+
+    def test_dns_guard_against_regression(self):
+        for key in ("dns-server","fallback-dns-server","direct-dns-server","proxy-dns-server",
+                    "udp-policy-not-supported-behaviour","dns-direct-system","always-ip-address",
+                    "allow-dns-all","allow-dns-svcb","hijack-dns"):
+            settings=self.settings.copy()
+            settings[key]="system" if key.endswith("server") else "true"
+            with self.subTest(key=key):
+                self.assertRaises(r.PatchError,r.check_dns,settings)
+
+    def test_local_direct_suffix_guard(self):
+        sample=self.source.replace("[Rule]","[Rule]\nDOMAIN-SUFFIX,pddpic.com,PROXY")
+        with self.assertRaisesRegex(r.PatchError,"pddpic"):
+            r.patch_upstream(sample)
+
+    def test_explicit_and_default_domains(self):
+        rules=r.rule_lines(self.profile)
+        for host in ("raw.githubusercontent.com","chatgpt.com","dns.google","cloudflare-dns.com"):
+            decision,row=r.match(rules,host)
+            self.assertEqual(decision,"PROXY")
+            self.assertTrue(row.startswith("DOMAIN-SUFFIX,"))
+        for host in ("unlisted-test.invalid","hello.example.org"):
+            self.assertEqual(r.match(rules,host),("PROXY",r.TAIL[1]))
+        self.assertEqual(r.match(rules,"aws.qq.com")[0],"PROXY")
+        self.assertEqual(r.match(rules,"www.qq.com")[0],"DIRECT")
+
+    def test_reject_redirect_before_following_it(self):
+        handler=r.RejectRedirect()
+        req=r.urllib.request.Request(r.DEFAULT_SOURCE)
+        for code in (301,302,303,307,308):
+            self.assertIsNone(handler.redirect_request(req,None,code,"redirect",{},"https://example.org/"))
+        self.assertRaises(r.PatchError,r.fetch_url,"https://example.org/")
+
+    def test_update_rejects_missing_or_mismatched_pair(self):
+        import json
+        for state in ("missing_config","missing_manifest","stale_hash","bad_json"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as d:
+                f=Path(d)/"test.conf"
+                m=Path(d)/"build.json"
+                if state!="missing_config":
+                    f.write_text(self.profile,encoding="utf8")
+                if state!="missing_manifest":
+                    m.write_text("{" if state=="bad_json" else json.dumps({
+                        "upstream_rules":392,"output_sha256":"0"*64}),encoding="utf8")
+                def snapshot():
+                    return {p.name:p.read_bytes() for p in Path(d).iterdir()}
+                before=snapshot()
+                argv=["build","--fetch","--repo","user/repo","--output",str(f),"--metadata",str(m)]
+                with patch.object(sys,"argv",argv),patch.object(r,"fetch_url") as fetch,contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(r.main(),1)
+                    fetch.assert_not_called()
+                self.assertEqual(before,snapshot())
+
+    def test_update_rejects_invalid_download_without_publishing(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            f,m=Path(d)/"test.conf",Path(d)/"test.json"
+            f.write_text(self.profile,encoding="utf8")
+            m.write_text(json.dumps({"upstream_rules":392,"output_sha256":r.digest(f.read_bytes())}),encoding="utf8")
+            argv=["build","--fetch","--repo","user/repo","--output",str(f),"--metadata",str(m)]
+            before=f.read_bytes(),m.read_bytes()
+            with patch.object(sys,"argv",argv),patch.object(r,"fetch_url",return_value="<html>"),contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(r.main(),1)
+            self.assertEqual(before,(f.read_bytes(),m.read_bytes()))
 
 
 if __name__=="__main__":

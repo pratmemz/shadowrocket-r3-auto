@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R3.1. Johnshall sr_cnip.conf only. Compatible with the existing R3 workflow."""
+"""R3.2. Johnshall sr_cnip.conf only. Compatible with the existing R3 workflow."""
 import argparse
 import collections
 import hashlib
@@ -20,14 +20,27 @@ SELF = "https://raw.githubusercontent.com/{}/main/sr_cnip_r3_auto.conf"
 ORIGINAL_URL = "https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_cnip.conf"
 EXPECTED_DNS = "https://dns.alidns.com/dns-query, https://doh.pub/dns-query"
 GENERAL_KEYS = {"ipv6", "bypass-system", "skip-proxy", "bypass-tun", "dns-server"}
-DNS = """# R3.1: direct and node DNS. Proxy destination names should be resolved remotely.
-dns-server = https://dns.alidns.com/dns-query#no-h3, https://doh.pub/dns-query#no-h3
-fallback-dns-server = https://dns.alidns.com/dns-query#no-h3, https://doh.pub/dns-query#no-h3
+DNS_TARGETS = (
+    "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1",
+    "223.5.5.5", "223.6.6.6", "119.29.29.29", "119.28.28.28",
+    "114.114.114.114", "114.114.115.115", "180.76.76.76",
+)
+DNS = """# R3.2 | Strict DNS profile. Test your apps before deploying.
+# Default and backup DoH use the default proxy. Direct domains and node names have separate DNS.
+dns-server = https://dns.google/dns-query#proxy
+fallback-dns-server = https://cloudflare-dns.com/dns-query#proxy
+direct-dns-server = https://dns.alidns.com/dns-query#no-h3, https://doh.pub/dns-query#no-h3
 dns-direct-system = false
 proxy-dns-server = https://dns.alidns.com/dns-query#no-h3
+# Strict mode can affect service discovery and non-address lookups such as TXT and SRV.
+allow-dns-all = false
+allow-dns-svcb = false
+hijack-dns = {targets}
 always-ip-address = false
-udp-policy-not-supported-behaviour = REJECT"""
-HEADER = """# R3.1 | Johnshall / Moshel | sr_cnip.conf (no ad filtering)
+udp-policy-not-supported-behaviour = REJECT""".format(
+    targets=",".join(ip + ":53" for ip in DNS_TARGETS)
+)
+HEADER = """# R3.2 | Johnshall / Moshel | sr_cnip.conf (no ad filtering)
 # https://github.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever
 # Local overlay: no pre-resolution for IP rules, Google CN exceptions, no rewriting or MITM.
 # Only [General] and [Rule] are emitted. Client and provider behaviour still needs testing."""
@@ -49,12 +62,19 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+class RejectRedirect(urllib.request.HTTPRedirectHandler):
+    """Stop before following a redirect to any other address."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def fetch_url(url):
     check(url == DEFAULT_SOURCE, "Wrong upstream")
-    req = urllib.request.Request(url, headers={"User-Agent": "Shadowrocket-R3.1-sync"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Shadowrocket-R3.2-sync"})
+    opener = urllib.request.build_opener(RejectRedirect())
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=22) as resp:
+            with opener.open(req, timeout=22) as resp:
                 check(resp.geturl() == DEFAULT_SOURCE and resp.status == 200, "Unexpected HTTP response")
                 raw = resp.read(MAX + 1)
                 check(len(raw) <= MAX, "Upstream too large")
@@ -165,9 +185,30 @@ def domain_policy(text, domain):
     return match(rule_lines(text),domain)[0]
 
 
+def check_dns(settings):
+    check(settings.get("dns-server") == "https://dns.google/dns-query#proxy",
+          "Unexpected default resolver")
+    check(settings.get("fallback-dns-server") == "https://cloudflare-dns.com/dns-query#proxy",
+          "Unexpected fallback resolver")
+    check(settings.get("direct-dns-server") ==
+          "https://dns.alidns.com/dns-query#no-h3, https://doh.pub/dns-query#no-h3",
+          "Unexpected direct resolver")
+    check(settings.get("proxy-dns-server") == "https://dns.alidns.com/dns-query#no-h3",
+          "Unexpected node resolver")
+    for key in ("dns-direct-system", "always-ip-address", "allow-dns-all", "allow-dns-svcb"):
+        check(settings.get(key) == "false", "Review DNS setting " + key)
+    check(settings.get("udp-policy-not-supported-behaviour") == "REJECT",
+          "Unsafe UDP fallback")
+    targets = settings.get("hijack-dns", "").split(",")
+    check(len(targets) == len(set(targets)) == len(DNS_TARGETS)
+          and set(targets) == {str(ipaddress.IPv4Address(ip)) + ":53" for ip in DNS_TARGETS},
+          "Resolver list changed")
+
+
 def validate(text,expected,settings):
     sec=split_sections(text)
     check(list(sec)==["General","Rule"] and general(sec["General"])==settings,"Output settings changed")
+    check_dns(general(sec["General"]))
     rows=sec["Rule"]
     check(rows==expected and rows[-2:]==TAIL,"Upstream sequence or final policy changed")
     for r in rows[:-2]:
@@ -185,7 +226,15 @@ def validate(text,expected,settings):
         check(match(rows,d)[0]=="DIRECT","Domestic route changed for "+d)
     for d in ("services.googleapis.cn","earth.google.com","www.google.cn","raw.githubusercontent.com"):
         check(match(rows,d)[0]=="PROXY" and match(rows,d)[1]!=TAIL[1], "Lost explicit route for "+d)
-    check(match(rows,"r31-probe.invalid")==("PROXY",TAIL[1]),"Check default policy")
+    # Sample every maintained suffix and one synthetic child. Specific exceptions may still win.
+    for filename,policy in (("domestic_direct.txt","DIRECT"),("priority_proxy.txt","PROXY")):
+        for item in local_rules(filename,policy):
+            kind,suffix,_ = item.split(",")[:3]
+            if kind == "DOMAIN-SUFFIX":
+                for host in (suffix, "r32-probe."+suffix):
+                    decision,hit = match(rows,host)
+                    check(decision == policy and hit != TAIL[1], "Review route for " + host)
+    check(match(rows,"r32-probe.invalid")==("PROXY",TAIL[1]),"Check default policy")
     for addr in ("8.8.8.8","8.8.4.4","1.1.1.1","1.0.0.1"):
         check("IP-CIDR,"+addr+"/32,PROXY,no-resolve" in rows,"Missing resolver route")
 
@@ -242,6 +291,9 @@ def main():
             check(bool(args.repo),"Use --repo OWNER/REPO for online builds")
         url=SELF.format(args.repo) if args.repo else None
         prev=None
+        if args.fetch and args.metadata:
+            check(args.metadata.is_file() == args.output.is_file(),
+                  "Restore both the last published file and its manifest before updating")
         if args.metadata and args.metadata.exists():
             check(args.metadata.resolve()!=args.output.resolve(),"Output and metadata must differ")
             meta=json.loads(args.metadata.read_text(encoding="utf8"))
@@ -250,7 +302,7 @@ def main():
                 check(args.output.exists() and digest(args.output.read_bytes())==meta["output_sha256"],"Published file and manifest differ")
         source=fetch_url(DEFAULT_SOURCE) if args.fetch else args.source.read_text(encoding="utf-8-sig")
         result=patch_upstream(source,url,prev)
-        report={"version":"R3.1","source_url":DEFAULT_SOURCE if args.fetch else "local-fixture",
+        report={"version":"R3.2","source_url":DEFAULT_SOURCE if args.fetch else "local-fixture",
                 "source_sha256":digest(source.encode()),"output_sha256":digest(result.encode()),
                 "upstream_rules":len(rule_lines(source)),"output_rules":len(rule_lines(result)),
                 "automatic_self_update_url":url,"status":"PASS_STATIC_CHECKS_CLIENT_TEST_NOT_PERFORMED"}
