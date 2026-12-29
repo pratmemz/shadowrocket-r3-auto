@@ -1,52 +1,115 @@
-
 name: R3 Shadowrocket upstream sync
 
 on:
   workflow_dispatch:
   schedule:
-    # UTC 01:30 = Beijing 09:30
+    # UTC 01:30 = Asia/Shanghai 09:30
     - cron: '30 1 * * *'
 
 permissions:
-  contents: write
-
+  contents: read
 
 concurrency:
   group: shadowrocket-r3-autosync-v2
   cancel-in-progress: false
 
-
 jobs:
-  update:
+  validate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      config: ${{ steps.export.outputs.config }}
+      manifest: ${{ steps.export.outputs.manifest }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          persist-credentials: true
-
+          persist-credentials: false
       - name: Prepare Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
-
-      - name: Fetch and build updated configuration
+        run: python -IB -m unittest discover -s tests -v
+      - name: Validate and build
+        shell: bash
         run: |
-          python scripts/build_r3.py --fetch --repo "$GITHUB_REPOSITORY" \
+          set -euo pipefail
+          test -s sr_cnip_r3_auto.conf
+          test -s build_manifest.json
+          python -IB scripts/build_r3.py --fetch --repo "$GITHUB_REPOSITORY" \
             --output sr_cnip_r3_auto.conf --metadata build_manifest.json
-
-      - name: Commit tested output when changed
+      - name: Pass only the two tested public files
+        id: export
+        shell: bash
         run: |
-          git add sr_cnip_r3_auto.conf build_manifest.json
+          set -euo pipefail
+          # Stay below Linux's per-environment-variable size limit, even after Base64.
+          test "$(wc -c < sr_cnip_r3_auto.conf)" -le 90000
+          test "$(wc -c < build_manifest.json)" -le 4096
+          {
+            echo "config=$(base64 -w0 sr_cnip_r3_auto.conf)"
+            echo "manifest=$(base64 -w0 build_manifest.json)"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: validate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the same revision
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Check file integrity and self-update URL
+        shell: bash
+        env:
+          CONFIG_B64: ${{ needs.validate.outputs.config }}
+          MANIFEST_B64: ${{ needs.validate.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          python3 -IB - <<'PY'
+          import base64, hashlib, json, os
+          from pathlib import Path
+          def require(condition):
+              if not condition:
+                  raise SystemExit("Refusing incomplete or inconsistent build")
+          def read(name, limit):
+              data = base64.b64decode(os.environ[name], validate=True)
+              require(0 < len(data) <= limit)
+              return data
+          cfg = read("CONFIG_B64", 90000)
+          data = read("MANIFEST_B64", 4096)
+          meta = json.loads(data)
+          url = "https://raw.githubusercontent.com/" + os.environ["GITHUB_REPOSITORY"] + "/main/sr_cnip_r3_auto.conf"
+          require(meta["output_sha256"] == hashlib.sha256(cfg).hexdigest())
+          require(meta["automatic_self_update_url"] == url)
+          require(meta["status"] == "PASS_STATIC_CHECKS_CLIENT_TEST_NOT_PERFORMED")
+          rows = [s.strip() for s in cfg.decode("utf-8").splitlines() if s.strip() and not s.lstrip().startswith("#")]
+          require([x for x in rows if x.startswith("[")] == ["[General]", "[Rule]"])
+          require([x for x in rows if x.lower().startswith("update-url")] == ["update-url = " + url])
+          require(len(rows) - rows.index("[Rule]") - 1 == meta["output_rules"])
+          require(rows[-2:] == ["GEOIP,CN,DIRECT,no-resolve", "FINAL,PROXY,dns-failed"])
+          Path("sr_cnip_r3_auto.conf").write_bytes(cfg)
+          Path("build_manifest.json").write_bytes(data)
+          PY
+      - name: Commit and push changed output only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git add -- sr_cnip_r3_auto.conf build_manifest.json
           if git diff --cached --quiet; then
-            echo "No upstream or output changes"
+            echo "No changes"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore: refresh validated Shadowrocket R3 overlay"
-          git push
+          git commit -m "chore: refresh validated Shadowrocket R3 overlay" -- sr_cnip_r3_auto.conf build_manifest.json
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/main
